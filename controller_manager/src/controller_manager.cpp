@@ -902,6 +902,7 @@ void ControllerManager::init_resource_manager(const std::string & robot_descript
     params_->defaults.deactivate_controllers_on_hardware_self_deactivate;
   params.handle_exceptions = params_->handle_exceptions;
   params.components_to_not_load = params_->hardware_components_initial_state.not_loaded;
+  params.allow_non_realtime_cores = params_->allow_non_realtime_cores;
 
   if (resource_manager_ == nullptr)
   {
@@ -2761,6 +2762,7 @@ controller_interface::ControllerInterfaceBaseSharedPtr ControllerManager::add_co
     controller_params.node_options = controller_node_options;
     controller_params.hard_joint_limits = resource_manager_->get_hard_joint_limits();
     controller_params.soft_joint_limits = resource_manager_->get_soft_joint_limits();
+    controller_params.allow_non_realtime_cores = params_->allow_non_realtime_cores;
     if (controller.c->init(controller_params) == controller_interface::return_type::ERROR)
     {
       to.clear();
@@ -3907,9 +3909,10 @@ controller_interface::return_type ControllerManager::update(
 
   const auto introspection_start_time = std::chrono::steady_clock::now();
   PUBLISH_ROS2_CONTROL_INTROSPECTION_DATA_ASYNC(hardware_interface::DEFAULT_REGISTRY_KEY);
-  execution_time_.introspection_time = std::chrono::duration<double, std::micro>(
-                                         std::chrono::steady_clock::now() - introspection_start_time)
-                                         .count();
+  execution_time_.introspection_time =
+    std::chrono::duration<double, std::micro>(
+      std::chrono::steady_clock::now() - introspection_start_time)
+      .count();
 
   execution_time_.update_time =
     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start_time)

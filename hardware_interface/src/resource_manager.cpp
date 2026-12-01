@@ -169,6 +169,7 @@ public:
     robot_description_ = rm_param.robot_description;
     cm_update_rate_ = rm_param.update_rate;
     handle_exception_ = rm_param.handle_exceptions;
+    allow_non_realtime_cores_ = rm_param.allow_non_realtime_cores;
   }
 
   template <class HardwareT, class HardwareInterfaceT>
@@ -255,6 +256,7 @@ public:
         "hardware_component.{}.{}", params.hardware_info.type, params.hardware_info.name));
     component_params.executor = params.executor;
     component_params.node_namespace = params.node_namespace;
+    component_params.allow_non_realtime_cores = params.allow_non_realtime_cores;
     RCLCPP_INFO(
       get_logger(), "Initialize hardware '%s' ", component_params.hardware_info.name.c_str());
 
@@ -1380,6 +1382,7 @@ public:
   rclcpp::Logger rm_logger_;
   rclcpp::Executor::WeakPtr executor_;
   std::string node_namespace_;
+  bool allow_non_realtime_cores_ = false;
   bool handle_exception_ = true;
 
   std::vector<Actuator> actuators_;
@@ -1577,6 +1580,7 @@ bool ResourceManager::load_and_initialize_components(
     interface_params.clock = resource_storage_->rm_clock_;
     interface_params.logger = resource_storage_->rm_logger_;
     interface_params.node_namespace = resource_storage_->node_namespace_;
+    interface_params.allow_non_realtime_cores = resource_storage_->allow_non_realtime_cores_;
 
     if (individual_hardware_info.type == actuator_type)
     {
@@ -1636,6 +1640,7 @@ bool ResourceManager::load_and_initialize_components(
   resource_storage_->cm_update_rate_ = params.update_rate;
   resource_storage_->executor_ = params.executor;
   resource_storage_->node_namespace_ = params.node_namespace;
+  resource_storage_->allow_non_realtime_cores_ = params.allow_non_realtime_cores;
   params_.handle_exceptions = params.handle_exceptions;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
