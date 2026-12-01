@@ -56,6 +56,32 @@ struct ControllerInterfaceBase::ControllerInterfaceBaseImpl
   bool has_own_update_loop_ = false;
   // true while the own loop is in update()
   std::atomic_bool loop_update_in_progress_ = false;
+  // Statistics of the update() calls of the own loop. The async thread writes them, the
+  // controller manager thread reads them in trigger_update().
+  std::atomic<int64_t> loop_update_execution_time_ns_ = 0;
+  std::atomic<int64_t> loop_update_period_ns_ = 0;
+  std::atomic<uint64_t> loop_update_count_ = 0;
+  // last loop_update_count_ that trigger_update() reported
+  uint64_t reported_loop_update_count_ = 0;
+  // number of waits for the hardware that timed out
+  uint64_t sync_timeouts_ = 0;
+
+  /// Call update() and store its execution time and period. A period of zero is not reported.
+  return_type measured_loop_update(
+    ControllerInterfaceBase & controller, const rclcpp::Time & time,
+    const rclcpp::Duration & period, bool has_period)
+  {
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto result = controller.update(time, period);
+    loop_update_execution_time_ns_.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start_time)
+        .count(),
+      std::memory_order_relaxed);
+    loop_update_period_ns_.store(has_period ? period.nanoseconds() : 0, std::memory_order_relaxed);
+    loop_update_count_.fetch_add(1, std::memory_order_release);
+    return result;
+  }
 };
 
 namespace
@@ -339,7 +365,8 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
     }
     async_params.initialize(impl_->node_, "async_parameters.");
 
-    if (async_params.thread_name.empty()) {
+    if (async_params.thread_name.empty())
+    {
       async_params.thread_name = get_node()->get_name();
     }
 
@@ -376,6 +403,7 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
             if (!cycle_count.has_value())
             {
               // timeout! return and allow for cleanup
+              impl_->sync_timeouts_++;
               return return_type::OK;
             }
 
@@ -404,10 +432,13 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
           // times out loses its period. Take time and period after the wait.
           rclcpp::Time update_time = time;
           rclcpp::Duration update_period = period;
+          bool has_period = true;
           if (impl_->hardware_sync_signal_)
           {
             update_time = impl_->ctrl_itf_params_.clock->now();
-            if (impl_->last_sync_update_time_.get_clock_type() == update_time.get_clock_type())
+            has_period =
+              impl_->last_sync_update_time_.get_clock_type() == update_time.get_clock_type();
+            if (has_period)
             {
               update_period = update_time - impl_->last_sync_update_time_;
             }
@@ -417,7 +448,8 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
           // call signal_update_finished() even if update() throws.
           try
           {
-            auto result = this->update(update_time, update_period);
+            auto result =
+              impl_->measured_loop_update(*this, update_time, update_period, has_period);
             if (impl_->hardware_sync_signal_)
             {
               impl_->hardware_sync_signal_->signal_update_finished();
@@ -437,6 +469,7 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
 
       REGISTER_ROS2_CONTROL_INTROSPECTION("sync_triggers", &impl_->sync_triggers_);
       REGISTER_ROS2_CONTROL_INTROSPECTION("sync_latency_us", &impl_->sync_latency_us_);
+      REGISTER_ROS2_CONTROL_INTROSPECTION("sync_timeouts", &impl_->sync_timeouts_);
     }
     else
     {
@@ -449,7 +482,7 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
           {
             return return_type::OK;
           }
-          return this->update(time, period);
+          return impl_->measured_loop_update(*this, time, period, true);
         },
         async_params);
     }
@@ -533,14 +566,34 @@ ControllerUpdateStatus ControllerInterfaceBase::trigger_update(
     }
     status.successful = result.first;
     status.result = result.second;
-    const auto execution_time = impl_->async_handler_->get_last_execution_time();
-    if (execution_time.count() > 0)
+    if (impl_->has_own_update_loop_)
     {
-      status.execution_time = execution_time;
+      // The callback of the own loop includes the wait for the hardware. Report only the update()
+      // calls, and each of them only once.
+      const auto update_count = impl_->loop_update_count_.load(std::memory_order_acquire);
+      if (update_count != impl_->reported_loop_update_count_)
+      {
+        impl_->reported_loop_update_count_ = update_count;
+        status.execution_time = std::chrono::nanoseconds(
+          impl_->loop_update_execution_time_ns_.load(std::memory_order_relaxed));
+        const int64_t period_ns = impl_->loop_update_period_ns_.load(std::memory_order_relaxed);
+        if (period_ns > 0)
+        {
+          status.period = rclcpp::Duration(std::chrono::nanoseconds(period_ns));
+        }
+      }
     }
-    if (last_trigger_time.get_clock_type() != RCL_CLOCK_UNINITIALIZED)
+    else
     {
-      status.period = impl_->async_handler_->get_current_callback_period();
+      const auto execution_time = impl_->async_handler_->get_last_execution_time();
+      if (execution_time.count() > 0)
+      {
+        status.execution_time = execution_time;
+      }
+      if (last_trigger_time.get_clock_type() != RCL_CLOCK_UNINITIALIZED)
+      {
+        status.period = impl_->async_handler_->get_current_callback_period();
+      }
     }
   }
   else
