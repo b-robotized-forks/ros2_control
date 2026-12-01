@@ -268,3 +268,37 @@ TEST(TestableControllerInterface, default_returns_for_chainable_controllers_meth
 
   rclcpp::shutdown();
 }
+
+TEST(TestableControllerInterface, synchronous_controller_with_self_paced_policy)
+{
+  // A synchronous controller has no sync signal. The scheduling policy self_paced must not make
+  // activate, deactivate and cleanup use it (it crashed with a null pointer on deactivate).
+  rclcpp::init(0, nullptr);
+
+  TestableControllerInterface controller;
+  auto node_options = controller.define_custom_node_options();
+  std::vector<std::string> node_options_arguments = node_options.arguments();
+  node_options_arguments.push_back("--ros-args");
+  node_options_arguments.push_back("-p");
+  node_options_arguments.push_back("is_async:=false");
+  node_options_arguments.push_back("-p");
+  node_options_arguments.push_back("async_parameters.scheduling_policy:=self_paced");
+  node_options = node_options.arguments(node_options_arguments);
+  ASSERT_EQ(
+    controller.init(TEST_CONTROLLER_NAME, "", 100.0, "", node_options),
+    controller_interface::return_type::OK);
+
+  ASSERT_EQ(controller.configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_FALSE(controller.is_async());
+  EXPECT_FALSE(controller.is_self_paced());
+
+  ASSERT_EQ(
+    controller.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_EQ(
+    controller.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(
+    controller.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+
+  controller.get_node()->shutdown();
+  rclcpp::shutdown();
+}
