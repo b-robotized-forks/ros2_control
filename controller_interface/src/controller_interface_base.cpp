@@ -318,9 +318,11 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
     }
     async_params.initialize(impl_->node_, "async_parameters.");
 
-    if (async_params.thread_name.empty()) {
+    if (async_params.thread_name.empty())
+    {
       async_params.thread_name = get_node()->get_name();
     }
+    async_params.allow_non_realtime_cores = params.allow_non_realtime_cores;
 
     if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::DETACHED)
     {
@@ -333,83 +335,90 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
       get_node()->get_logger(), "Starting async handler with scheduler priority: %d",
       async_params.thread_priority);
     impl_->async_handler_ = std::make_unique<realtime_tools::AsyncFunctionHandler<return_type>>();
-
-    if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SELF_PACED)
+    try
     {
-      // TODO: (nb) do we parametrize this 0.9?
-      std::chrono::nanoseconds sync_signal_timeout =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::duration<double>(0.9 / get_update_rate()));
+      if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SELF_PACED)
+      {
+        // TODO: (nb) do we parametrize this 0.9?
+        std::chrono::nanoseconds sync_signal_timeout =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double>(0.9 / get_update_rate()));
 
-      impl_->async_handler_->init(
-        [this, sync_signal_timeout](const rclcpp::Time & time, const rclcpp::Duration & period)
-        {
-          if (impl_->hardware_sync_signal_)
-          {
-            auto cycle_count =
-              impl_->hardware_sync_signal_->wait_for_signal_read_finished(sync_signal_timeout);
-
-            if (!cycle_count.has_value())
-            {
-              // timeout! return and allow for cleanup
-              return return_type::OK;
-            }
-
-            // Update introspection variables.
-            auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-            auto last_signal_time =
-              impl_->hardware_sync_signal_->get_last_signal_read_finished_time();
-            impl_->sync_triggers_ = static_cast<int64_t>(cycle_count.value());
-            impl_->sync_latency_us_ =
-              static_cast<double>(now - static_cast<int64_t>(last_signal_time)) / 1000.0;
-          }
-
-          // The async handler takes time and period before the wait for the hardware. A wait that
-          // times out loses its period. Take time and period after the wait.
-          rclcpp::Time update_time = time;
-          rclcpp::Duration update_period = period;
-          if (impl_->hardware_sync_signal_)
-          {
-            update_time = impl_->ctrl_itf_params_.clock->now();
-            if (impl_->last_sync_update_time_.get_clock_type() == update_time.get_clock_type())
-            {
-              update_period = update_time - impl_->last_sync_update_time_;
-            }
-            impl_->last_sync_update_time_ = update_time;
-          }
-
-          // call signal_update_finished() even if update() throws.
-          try
-          {
-            auto result = this->update(update_time, update_period);
-            if (impl_->hardware_sync_signal_)
-            {
-              impl_->hardware_sync_signal_->signal_update_finished();
-            }
-            return result;
-          }
-          catch (...)
+        impl_->async_handler_->init(
+          [this, sync_signal_timeout](const rclcpp::Time & time, const rclcpp::Duration & period)
           {
             if (impl_->hardware_sync_signal_)
             {
-              impl_->hardware_sync_signal_->signal_update_finished();
+              auto cycle_count =
+                impl_->hardware_sync_signal_->wait_for_signal_read_finished(sync_signal_timeout);
+
+              if (!cycle_count.has_value())
+              {
+                // timeout! return and allow for cleanup
+                return return_type::OK;
+              }
+
+              // Update introspection variables.
+              auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+              auto last_signal_time =
+                impl_->hardware_sync_signal_->get_last_signal_read_finished_time();
+              impl_->sync_triggers_ = static_cast<int64_t>(cycle_count.value());
+              impl_->sync_latency_us_ =
+                static_cast<double>(now - static_cast<int64_t>(last_signal_time)) / 1000.0;
             }
-            throw;
-          }
-        },
-        async_params);
 
-      REGISTER_ROS2_CONTROL_INTROSPECTION("sync_triggers", &impl_->sync_triggers_);
-      REGISTER_ROS2_CONTROL_INTROSPECTION("sync_latency_us", &impl_->sync_latency_us_);
+            // The async handler takes time and period before the wait for the hardware. A wait that
+            // times out loses its period. Take time and period after the wait.
+            rclcpp::Time update_time = time;
+            rclcpp::Duration update_period = period;
+            if (impl_->hardware_sync_signal_)
+            {
+              update_time = impl_->ctrl_itf_params_.clock->now();
+              if (impl_->last_sync_update_time_.get_clock_type() == update_time.get_clock_type())
+              {
+                update_period = update_time - impl_->last_sync_update_time_;
+              }
+              impl_->last_sync_update_time_ = update_time;
+            }
+
+            // call signal_update_finished() even if update() throws.
+            try
+            {
+              auto result = this->update(update_time, update_period);
+              if (impl_->hardware_sync_signal_)
+              {
+                impl_->hardware_sync_signal_->signal_update_finished();
+              }
+              return result;
+            }
+            catch (...)
+            {
+              if (impl_->hardware_sync_signal_)
+              {
+                impl_->hardware_sync_signal_->signal_update_finished();
+              }
+              throw;
+            }
+          },
+          async_params);
+
+        REGISTER_ROS2_CONTROL_INTROSPECTION("sync_triggers", &impl_->sync_triggers_);
+        REGISTER_ROS2_CONTROL_INTROSPECTION("sync_latency_us", &impl_->sync_latency_us_);
+      }
+      else
+      {
+        impl_->async_handler_->init(
+          std::bind(
+            &ControllerInterfaceBase::update, this, std::placeholders::_1, std::placeholders::_2),
+          async_params);
+      }
     }
-    else
+    catch (const std::runtime_error & e)
     {
-      impl_->async_handler_->init(
-        std::bind(
-          &ControllerInterfaceBase::update, this, std::placeholders::_1, std::placeholders::_2),
-        async_params);
+      RCLCPP_ERROR(get_node()->get_logger(), "%s", e.what());
+      impl_->async_handler_.reset();
+      return get_node()->get_current_state();
     }
-
     impl_->async_handler_->start_thread();
   }
 

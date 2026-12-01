@@ -29,6 +29,10 @@ controller_interface
 
 controller_manager
 ******************
+* If the system reserves CPU cores for real-time work (``isolcpus``, ``nohz_full`` or isolated
+  cgroup v2 partitions), a ``cpu_affinity`` with other cores is now an error. This applies to the
+  controller manager, asynchronous hardware components and asynchronous controllers. Use only the
+  reserved cores, or set the controller manager parameter ``allow_non_realtime_cores`` to ``true``.
 
 * Rename ``class_type`` to ``plugin_name`` (`#780 <https://github.com/ros-controls/ros2_control/pull/780>`_)
 * CM now subscribes to ``robot_description`` topic instead of ``~/robot_description`` (`#1410 <https://github.com/ros-controls/ros2_control/pull/1410>`_). As a consequence, when using multiple controller managers, you have to remap the topic within the launch file, an example for a python launch file:

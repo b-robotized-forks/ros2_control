@@ -39,6 +39,7 @@ For details see the controller_manager section.
 
 controller_manager
 ******************
+* If the system reserves CPU cores for real-time work (``isolcpus``, ``nohz_full`` or isolated cgroup v2 partitions), the real-time threads of the controller manager, of asynchronous hardware components and of asynchronous controllers are pinned to these cores by default. A CPU affinity with other cores is an error, unless the new parameter ``allow_non_realtime_cores`` is ``true``.
 * URDF is now passed to controllers on init (`#1088 <https://github.com/ros-controls/ros2_control/pull/1088>`_)
   This should help avoiding extra legwork in controllers to get access to the ``/robot_description``.
 * Pass controller manager update rate on the init of the controller interface (`#1141 <https://github.com/ros-controls/ros2_control/pull/1141>`_)
