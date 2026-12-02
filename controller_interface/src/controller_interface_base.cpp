@@ -182,6 +182,8 @@ return_type ControllerInterfaceBase::init(
         "true.",
         scheduling_policy.c_str());
       impl_->is_async_ = true;
+      // Tools that read the parameter see the value that is used
+      get_node()->set_parameter(rclcpp::Parameter("is_async", true));
     }
   }
   catch (const std::exception & e)

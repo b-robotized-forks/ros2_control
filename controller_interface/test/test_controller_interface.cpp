@@ -298,6 +298,7 @@ TEST(TestableControllerInterface, synchronous_controller_with_self_paced_policy)
 
   ASSERT_EQ(controller.configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   EXPECT_TRUE(controller.is_async());
+  EXPECT_TRUE(controller.get_node()->get_parameter("is_async").as_bool());
   EXPECT_TRUE(controller.is_self_paced());
 
   ASSERT_EQ(
