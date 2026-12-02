@@ -1502,6 +1502,32 @@ TEST_F(TestComponentParser, successfully_parse_valid_urdf_async_components)
     hardware_info.async_params.cpu_affinity_cores, testing::ContainerEq(std::vector<int>({1})));
 }
 
+TEST_F(TestComponentParser, self_paced_component_without_is_async_is_async)
+{
+  // A self-paced component runs in its own thread: is_async false is corrected (with a warning).
+  const std::string urdf_to_test = std::string(ros2_control_test_assets::urdf_head) + R"(
+  <ros2_control name="SelfPacedSystem" type="system" is_async="false">
+    <hardware>
+      <plugin>mock_components/GenericSystem</plugin>
+    </hardware>
+    <properties>
+      <async scheduling_policy="self_paced"/>
+    </properties>
+    <joint name="joint1">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+    </joint>
+  </ros2_control>
+)" + ros2_control_test_assets::urdf_tail;
+  const auto control_hardware = parse_control_resources_from_urdf(urdf_to_test);
+  ASSERT_THAT(control_hardware, SizeIs(1));
+  const auto & hardware_info = control_hardware.front();
+  EXPECT_TRUE(hardware_info.is_async);
+  EXPECT_EQ(hardware_info.async_params.scheduling_policy, "self_paced");
+  EXPECT_EQ(hardware_info.thread_priority, 50);
+  EXPECT_EQ(hardware_info.async_params.thread_priority, 50);
+}
+
 TEST_F(TestComponentParser, successfully_parse_parameter_empty)
 {
   const std::string urdf_to_test =

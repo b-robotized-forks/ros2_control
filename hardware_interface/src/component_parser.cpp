@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "rclcpp/version.h"
+#include "rcutils/logging_macros.h"
 // cppcheck-suppress syntaxError
 #if RCLCPP_VERSION_GTE(29, 0, 0)
 #include "urdf/model.hpp"
@@ -804,6 +805,25 @@ HardwareInfo parse_resource_from_xml(
         fmt::format(FMT_COMPILE("invalid tag name '{}'"), ros2_control_child_it->Name()));
     }
     ros2_control_child_it = ros2_control_child_it->NextSiblingElement();
+  }
+
+  // A self-paced component signals its read() to the self-paced controllers from its own thread:
+  // it is always asynchronous.
+  const auto & policy = hardware.async_params.scheduling_policy;
+  if (!hardware.is_async && (policy == "self_paced" || policy == "slave"))
+  {
+    RCUTILS_LOG_WARN_NAMED(
+      "resource_manager",
+      "Hardware '%s': the scheduling policy is '%s', but 'is_async' is false. A self-paced "
+      "component runs in its own thread: the component runs asynchronously. Set 'is_async' to "
+      "true.",
+      hardware.name.c_str(), policy.c_str());
+    hardware.is_async = true;
+    if (hardware.thread_priority == std::numeric_limits<int>::max())
+    {
+      hardware.thread_priority = parse_thread_priority_attribute(ros2_control_it);
+      hardware.async_params.thread_priority = hardware.thread_priority;
+    }
   }
 
   auto_fill_transmission_interfaces(hardware);
