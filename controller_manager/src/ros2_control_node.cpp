@@ -147,6 +147,9 @@ int main(int argc, char ** argv)
     RCLCPP_WARN_EXPRESSION(
       cm->get_logger(), !cpu_check.second.empty(), "%s", cpu_check.second.c_str());
   }
+  RCLCPP_INFO(
+    cm->get_logger(), "Control loop thread: %s",
+    realtime_tools::describe_cpu_setup(cpu_affinity, isolated_cpus).c_str());
 
   std::atomic<int> exit_code{0};
   std::thread cm_thread(
