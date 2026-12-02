@@ -265,7 +265,7 @@ std::vector<std::string> get_command_interfaces_names(
       {
         if (std::regex_match(interface_name, regex_pattern))
         {
-          command_interface_names.push_back(interface_name);
+          ros2_control::add_item(command_interface_names, interface_name);
         }
       }
     }
@@ -318,7 +318,7 @@ std::vector<std::string> get_state_interfaces_names(
       {
         if (std::regex_match(interface_name, regex_pattern))
         {
-          state_interface_names.push_back(interface_name);
+          ros2_control::add_item(state_interface_names, interface_name);
         }
       }
     }
@@ -3779,6 +3779,12 @@ controller_interface::return_type ControllerManager::update(
             loaded_controller.c->trigger_update(node_clock.now(), controller_actual_period);
           trigger_status = trigger_result.successful;
           controller_ret = trigger_result.result;
+          if (controller_ret != controller_interface::return_type::OK)
+          {
+            RCLCPP_ERROR(
+              get_logger(), "Controller '%s' update returned with not OK.",
+              loaded_controller.info.name.c_str());
+          }
           if (trigger_status && trigger_result.execution_time.has_value())
           {
             loaded_controller.execution_time_statistics->add_measurement(
