@@ -110,6 +110,14 @@ struct ResourceManagerParams
    * Components in this list will be skipped during the loading and initialization process of RM.
    */
   std::vector<std::string> components_to_not_load = {};
+
+  /**
+   * @brief Duration in seconds of the recent window over which the read/write periodicity and
+   * execution time of the hardware components are additionally collected (see
+   * HardwareComponentStatisticsData::recent_periodicity and
+   * HardwareComponentStatisticsData::recent_execution_time). Zero or negative disables it.
+   */
+  double hardware_components_statistics_window_duration = -1.0;
 };
 
 }  // namespace hardware_interface
