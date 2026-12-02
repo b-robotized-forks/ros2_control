@@ -168,6 +168,21 @@ return_type ControllerInterfaceBase::init(
       }
     }
     impl_->is_async_ = get_node()->get_parameter("is_async").as_bool();
+
+    // A self-paced controller follows the read() of its hardware in its own thread: it is always
+    // asynchronous.
+    const std::string scheduling_policy =
+      get_node()->get_parameter("async_parameters.scheduling_policy").as_string();
+    if (!impl_->is_async_ && (scheduling_policy == "self_paced" || scheduling_policy == "slave"))
+    {
+      RCLCPP_WARN(
+        get_node()->get_logger(),
+        "'async_parameters.scheduling_policy' is '%s', but 'is_async' is false. A self-paced "
+        "controller runs in its own thread: the controller runs asynchronously. Set 'is_async' to "
+        "true.",
+        scheduling_policy.c_str());
+      impl_->is_async_ = true;
+    }
   }
   catch (const std::exception & e)
   {
@@ -651,8 +666,8 @@ bool ControllerInterfaceBase::is_async_update_allowed() const
 
 bool ControllerInterfaceBase::is_self_paced() const
 {
-  // A synchronous controller is never self-paced, also if async_parameters.scheduling_policy is
-  // set: the controller manager links the sync signal only for async controllers.
+  // Only an async controller is self-paced: the controller manager links the sync signal only
+  // for async controllers.
   if (!is_async())
   {
     return false;

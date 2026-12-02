@@ -271,8 +271,9 @@ TEST(TestableControllerInterface, default_returns_for_chainable_controllers_meth
 
 TEST(TestableControllerInterface, synchronous_controller_with_self_paced_policy)
 {
-  // A synchronous controller has no sync signal. The scheduling policy self_paced must not make
-  // activate, deactivate and cleanup use it (it crashed with a null pointer on deactivate).
+  // is_async false with scheduling_policy self_paced: the controller runs asynchronously (with a
+  // warning). Without a controller manager it has no sync signal: activate, deactivate and
+  // cleanup must not use it (it crashed with a null pointer on deactivate).
   rclcpp::init(0, nullptr);
 
   TestableControllerInterface controller;
@@ -284,13 +285,20 @@ TEST(TestableControllerInterface, synchronous_controller_with_self_paced_policy)
   node_options_arguments.push_back("-p");
   node_options_arguments.push_back("async_parameters.scheduling_policy:=self_paced");
   node_options = node_options.arguments(node_options_arguments);
-  ASSERT_EQ(
-    controller.init(TEST_CONTROLLER_NAME, "", 100.0, "", node_options),
-    controller_interface::return_type::OK);
+  controller_interface::ControllerInterfaceParams params;
+  params.controller_name = TEST_CONTROLLER_NAME;
+  params.robot_description = "";
+  params.update_rate = 100;
+  params.controller_manager_update_rate = 100;
+  params.node_namespace = "";
+  params.node_options = node_options;
+  // The async handler of a self-paced controller needs a clock
+  params.clock = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
+  ASSERT_EQ(controller.init(params), controller_interface::return_type::OK);
 
   ASSERT_EQ(controller.configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
-  EXPECT_FALSE(controller.is_async());
-  EXPECT_FALSE(controller.is_self_paced());
+  EXPECT_TRUE(controller.is_async());
+  EXPECT_TRUE(controller.is_self_paced());
 
   ASSERT_EQ(
     controller.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
