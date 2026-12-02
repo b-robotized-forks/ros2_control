@@ -222,7 +222,7 @@ return_type ControllerInterfaceBase::init(
         impl_->async_handler_->reset_variables();
 
         // Register the controller so hardware write waits on read to complete
-        if (this->is_self_paced() && impl_->hardware_sync_signal_)
+        if (this->is_self_paced())
         {
           impl_->hardware_sync_signal_->register_controller();
         }
@@ -237,7 +237,7 @@ return_type ControllerInterfaceBase::init(
       enable_introspection(false);
       impl_->lifecycle_id_.store(this->get_lifecycle_state().id(), std::memory_order_release);
 
-      if (this->is_self_paced() && impl_->hardware_sync_signal_)
+      if (this->is_self_paced())
       {
         impl_->hardware_sync_signal_->unregister_controller();
       }
@@ -649,7 +649,7 @@ void ControllerInterfaceBase::stop_async_handler_thread()
 {
   if (is_async() && impl_->async_handler_ && impl_->async_handler_->is_running())
   {
-    if (this->is_self_paced() && impl_->hardware_sync_signal_)
+    if (this->is_self_paced())
     {
       impl_->hardware_sync_signal_->unregister_controller();
     }
@@ -668,12 +668,6 @@ bool ControllerInterfaceBase::is_async_update_allowed() const
 
 bool ControllerInterfaceBase::is_self_paced() const
 {
-  // Only an async controller is self-paced: the controller manager links the sync signal only
-  // for async controllers.
-  if (!is_async())
-  {
-    return false;
-  }
   const auto scheduling_policy =
     get_node()->get_parameter("async_parameters.scheduling_policy").as_string();
   // 'slave' is the deprecated name of 'self_paced'
