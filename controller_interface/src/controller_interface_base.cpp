@@ -704,6 +704,11 @@ bool ControllerInterfaceBase::is_async_update_allowed() const
 
 bool ControllerInterfaceBase::is_self_paced() const
 {
+  // As for hardware components, the scheduling policy is used only by async controllers
+  if (!is_async())
+  {
+    return false;
+  }
   const auto scheduling_policy =
     get_node()->get_parameter("async_parameters.scheduling_policy").as_string();
   // 'slave' is the deprecated name of 'self_paced'
