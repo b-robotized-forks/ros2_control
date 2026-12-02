@@ -268,3 +268,42 @@ TEST(TestableControllerInterface, default_returns_for_chainable_controllers_meth
 
   rclcpp::shutdown();
 }
+
+TEST(TestableControllerInterface, synchronous_controller_with_self_paced_policy)
+{
+  // is_async false with scheduling_policy self_paced: the scheduling policy is ignored, the
+  // controller stays synchronous. Deactivate crashed before with a null sync signal.
+  rclcpp::init(0, nullptr);
+
+  TestableControllerInterface controller;
+  auto node_options = controller.define_custom_node_options();
+  std::vector<std::string> node_options_arguments = node_options.arguments();
+  node_options_arguments.push_back("--ros-args");
+  node_options_arguments.push_back("-p");
+  node_options_arguments.push_back("is_async:=false");
+  node_options_arguments.push_back("-p");
+  node_options_arguments.push_back("async_parameters.scheduling_policy:=self_paced");
+  node_options = node_options.arguments(node_options_arguments);
+  controller_interface::ControllerInterfaceParams params;
+  params.controller_name = TEST_CONTROLLER_NAME;
+  params.robot_description = "";
+  params.update_rate = 100;
+  params.controller_manager_update_rate = 100;
+  params.node_namespace = "";
+  params.node_options = node_options;
+  ASSERT_EQ(controller.init(params), controller_interface::return_type::OK);
+
+  EXPECT_FALSE(controller.is_async());
+  EXPECT_FALSE(controller.is_self_paced());
+
+  ASSERT_EQ(controller.configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(
+    controller.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_EQ(
+    controller.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(
+    controller.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+
+  controller.get_node()->shutdown();
+  rclcpp::shutdown();
+}
