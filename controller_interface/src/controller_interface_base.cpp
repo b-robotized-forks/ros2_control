@@ -25,6 +25,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -49,7 +50,29 @@ struct ControllerInterfaceBase::ControllerInterfaceBaseImpl
   std::shared_ptr<realtime_tools::SyncSignal> hardware_sync_signal_;
   uint64_t sync_triggers_ = 0;
   double sync_latency_us_ = 0.0;
+  // time of the last update() of a self-paced controller
+  rclcpp::Time last_sync_update_time_ = rclcpp::Time(0, 0, RCL_CLOCK_UNINITIALIZED);
+  // DETACHED and SELF_PACED controllers run update() in an own loop of the async thread
+  bool has_own_update_loop_ = false;
+  // true while the own loop is in update()
+  std::atomic_bool loop_update_in_progress_ = false;
 };
+
+namespace
+{
+/// Set a flag for the lifetime of the object (also when an exception is thrown).
+class ScopedFlag
+{
+public:
+  explicit ScopedFlag(std::atomic_bool & flag) : flag_(flag) { flag_.store(true); }
+  ~ScopedFlag() { flag_.store(false); }
+  ScopedFlag(const ScopedFlag &) = delete;
+  ScopedFlag & operator=(const ScopedFlag &) = delete;
+
+private:
+  std::atomic_bool & flag_;
+};
+}  // namespace
 
 ControllerInterfaceBase::ControllerInterfaceBase()
 : impl_(std::make_unique<ControllerInterfaceBaseImpl>())
@@ -124,11 +147,26 @@ return_type ControllerInterfaceBase::init(
     auto_declare<int>("async_parameters.execution_rate", impl_->ctrl_itf_params_.update_rate);
     auto_declare<bool>("async_parameters.wait_until_initial_trigger", true);
     auto_declare<bool>("async_parameters.print_warnings", true);
+    auto_declare<std::string>("async_parameters.sync_to_hardware", "");
+    // deprecated name of async_parameters.sync_to_hardware
     auto_declare<std::string>("async_parameters.slave_to_hardware", "");
     auto_declare<std::string>("async_parameters.thread_name", "");
 
     impl_->hardware_name_to_sync_ =
+      get_node()->get_parameter("async_parameters.sync_to_hardware").as_string();
+    const std::string deprecated_hardware_name_to_sync =
       get_node()->get_parameter("async_parameters.slave_to_hardware").as_string();
+    if (!deprecated_hardware_name_to_sync.empty())
+    {
+      RCLCPP_WARN(
+        get_node()->get_logger(),
+        "The parameter 'async_parameters.slave_to_hardware' is deprecated and will be removed. "
+        "Use 'async_parameters.sync_to_hardware'.");
+      if (impl_->hardware_name_to_sync_.empty())
+      {
+        impl_->hardware_name_to_sync_ = deprecated_hardware_name_to_sync;
+      }
+    }
     impl_->is_async_ = get_node()->get_parameter("is_async").as_bool();
   }
   catch (const std::exception & e)
@@ -167,7 +205,7 @@ return_type ControllerInterfaceBase::init(
         impl_->async_handler_->reset_variables();
 
         // Register the controller so hardware write waits on read to complete
-        if (this->is_slave())
+        if (this->is_self_paced())
         {
           impl_->hardware_sync_signal_->register_controller();
         }
@@ -182,7 +220,7 @@ return_type ControllerInterfaceBase::init(
       enable_introspection(false);
       impl_->lifecycle_id_.store(this->get_lifecycle_state().id(), std::memory_order_release);
 
-      if (this->is_slave())
+      if (this->is_self_paced())
       {
         impl_->hardware_sync_signal_->unregister_controller();
       }
@@ -316,8 +354,11 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
       get_node()->get_logger(), "Starting async handler with scheduler priority: %d",
       async_params.thread_priority);
     impl_->async_handler_ = std::make_unique<realtime_tools::AsyncFunctionHandler<return_type>>();
+    impl_->has_own_update_loop_ =
+      async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SELF_PACED ||
+      async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::DETACHED;
 
-    if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SLAVE)
+    if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SELF_PACED)
     {
       // TODO: (nb) do we parametrize this 0.9?
       std::chrono::nanoseconds sync_signal_timeout =
@@ -347,10 +388,36 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
               static_cast<double>(now - static_cast<int64_t>(last_signal_time)) / 1000.0;
           }
 
+          // The loop of the async thread runs also when the controller is not active. Do not call
+          // update() then: on_activate() and on_deactivate() change the interfaces.
+          ScopedFlag update_in_progress(impl_->loop_update_in_progress_);
+          if (!is_async_update_allowed())
+          {
+            if (impl_->hardware_sync_signal_)
+            {
+              impl_->hardware_sync_signal_->signal_update_finished();
+            }
+            return return_type::OK;
+          }
+
+          // The async handler takes time and period before the wait for the hardware. A wait that
+          // times out loses its period. Take time and period after the wait.
+          rclcpp::Time update_time = time;
+          rclcpp::Duration update_period = period;
+          if (impl_->hardware_sync_signal_)
+          {
+            update_time = impl_->ctrl_itf_params_.clock->now();
+            if (impl_->last_sync_update_time_.get_clock_type() == update_time.get_clock_type())
+            {
+              update_period = update_time - impl_->last_sync_update_time_;
+            }
+            impl_->last_sync_update_time_ = update_time;
+          }
+
           // call signal_update_finished() even if update() throws.
           try
           {
-            auto result = this->update(time, period);
+            auto result = this->update(update_time, update_period);
             if (impl_->hardware_sync_signal_)
             {
               impl_->hardware_sync_signal_->signal_update_finished();
@@ -374,8 +441,16 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
     else
     {
       impl_->async_handler_->init(
-        std::bind(
-          &ControllerInterfaceBase::update, this, std::placeholders::_1, std::placeholders::_2),
+        [this](const rclcpp::Time & time, const rclcpp::Duration & period)
+        {
+          // The DETACHED loop runs also when the controller is not active.
+          ScopedFlag update_in_progress(impl_->loop_update_in_progress_);
+          if (!is_async_update_allowed())
+          {
+            return return_type::OK;
+          }
+          return this->update(time, period);
+        },
         async_params);
     }
 
@@ -531,13 +606,25 @@ void ControllerInterfaceBase::wait_for_trigger_update_to_finish()
 {
   if (is_async() && impl_->async_handler_ && impl_->async_handler_->is_running())
   {
-    impl_->async_handler_->wait_for_trigger_cycle_to_finish();
+    if (impl_->has_own_update_loop_)
+    {
+      // The own loop holds the mutex of the async handler most of the time (also while it waits
+      // for the hardware). A lock of this mutex can wait for many seconds. Wait for the flag.
+      while (impl_->loop_update_in_progress_.load())
+      {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    }
+    else
+    {
+      impl_->async_handler_->wait_for_trigger_cycle_to_finish();
+    }
   }
 }
 
 void ControllerInterfaceBase::prepare_for_deactivation()
 {
-  impl_->skip_async_triggers_.store(true, std::memory_order_release);
+  impl_->skip_async_triggers_.store(true);
   this->wait_for_trigger_update_to_finish();
 }
 
@@ -545,7 +632,7 @@ void ControllerInterfaceBase::stop_async_handler_thread()
 {
   if (is_async() && impl_->async_handler_ && impl_->async_handler_->is_running())
   {
-    if (this->is_slave())
+    if (this->is_self_paced())
     {
       impl_->hardware_sync_signal_->unregister_controller();
     }
@@ -553,21 +640,31 @@ void ControllerInterfaceBase::stop_async_handler_thread()
   }
 }
 
-bool ControllerInterfaceBase::is_slave() const
+bool ControllerInterfaceBase::is_async_update_allowed() const
 {
-  auto scheduling_policy =
-    get_node()->get_parameter("async_parameters.scheduling_policy").as_string();
-  if (scheduling_policy != "slave")
-  {
-    return false;
-  }
-  return true;
+  // prepare_for_deactivation() sets skip_async_triggers_ before on_deactivate(). The state is
+  // ACTIVE only after on_activate() returned.
+  // Sequentially consistent with the store in prepare_for_deactivation() and the update flag.
+  return !impl_->skip_async_triggers_.load() &&
+         get_lifecycle_id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
 }
+
+bool ControllerInterfaceBase::is_self_paced() const
+{
+  const auto scheduling_policy =
+    get_node()->get_parameter("async_parameters.scheduling_policy").as_string();
+  // 'slave' is the deprecated name of 'self_paced'
+  return scheduling_policy == "self_paced" || scheduling_policy == "slave";
+}
+
+bool ControllerInterfaceBase::is_slave() const { return is_self_paced(); }
+
 bool ControllerInterfaceBase::set_sync_signal(std::shared_ptr<realtime_tools::SyncSignal> signal)
 {
-  if (!this->is_slave())
+  if (!this->is_self_paced())
   {
-    RCLCPP_INFO(get_node()->get_logger(), "AsyncSchedulingPolicy must be SLAVE to get sync_signal");
+    RCLCPP_INFO(
+      get_node()->get_logger(), "AsyncSchedulingPolicy must be SELF_PACED to get sync_signal");
     return false;
   }
 

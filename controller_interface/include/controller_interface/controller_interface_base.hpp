@@ -250,6 +250,10 @@ public:
 
   bool is_async() const;
 
+  /// Return true if the controller is async with the SELF_PACED scheduling policy.
+  bool is_self_paced() const;
+
+  [[deprecated("Use is_self_paced() instead.")]]
   bool is_slave() const;
 
   const std::string & get_robot_description() const;
@@ -438,6 +442,12 @@ private:
    * cleanup, error and shutdown lifecycle transitions.
    */
   void stop_async_handler_thread();
+
+  /**
+   * @brief Return true if the async thread can call update(): the controller is active and not
+   * being deactivated.
+   */
+  bool is_async_update_allowed() const;
 
   struct ControllerInterfaceBaseImpl;
   std::unique_ptr<ControllerInterfaceBaseImpl> impl_;
