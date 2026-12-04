@@ -14,9 +14,11 @@
 
 #include "test_controller_interface.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -26,6 +28,7 @@
 #include "lifecycle_msgs/msg/state.hpp"
 #include "rclcpp/executor_options.hpp"
 #include "rclcpp/executors/multi_threaded_executor.hpp"
+#include "realtime_tools/sync_signal.hpp"
 
 template <class T, size_t N>
 constexpr size_t arrlen(T (&)[N])
@@ -278,6 +281,101 @@ TEST(TestableControllerInterface, default_returns_for_chainable_controllers_meth
   EXPECT_FALSE(controller.is_in_chained_mode());
   EXPECT_FALSE(controller.set_chained_mode(false));
   EXPECT_FALSE(controller.is_in_chained_mode());
+
+  rclcpp::shutdown();
+}
+
+class SlowUpdateController : public TestableControllerInterface
+{
+public:
+  controller_interface::return_type update(
+    const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) override
+  {
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return controller_interface::return_type::OK;
+  }
+};
+
+TEST(TestableControllerInterface, self_paced_statistics_report_only_update)
+{
+  rclcpp::init(0, nullptr);
+  using namespace std::chrono_literals;
+  constexpr int update_rate = 500;
+  const auto cycle = std::chrono::nanoseconds(1s) / update_rate;
+
+  SlowUpdateController controller;
+  auto node_options = controller.define_custom_node_options();
+  std::vector<std::string> arguments = node_options.arguments();
+  arguments.insert(
+    arguments.end(),
+    {"--ros-args", "-p", "is_async:=true", "-p", "async_parameters.scheduling_policy:=self_paced"});
+  node_options.arguments(arguments);
+  controller_interface::ControllerInterfaceParams params;
+  params.controller_name = TEST_CONTROLLER_NAME;
+  params.update_rate = update_rate;
+  params.controller_manager_update_rate = update_rate;
+  params.node_options = node_options;
+  params.clock = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
+  ASSERT_EQ(controller.init(params), controller_interface::return_type::OK);
+
+  auto sync_signal = std::make_shared<realtime_tools::SyncSignal>();
+  ASSERT_TRUE(controller.set_sync_signal(sync_signal));
+  sync_signal->register_controller();
+  ASSERT_EQ(controller.configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(
+    controller.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  // Fake hardware: read() blocks until the next cycle (1.9 ms of each 2 ms), then the controller
+  // runs. The wait of the controller (0.9 of the cycle) times out between two reads.
+  std::atomic_bool stop_hardware = false;
+  std::thread hardware(
+    [&]()
+    {
+      auto next_cycle = std::chrono::steady_clock::now();
+      while (!stop_hardware.load())
+      {
+        next_cycle += cycle;
+        std::this_thread::sleep_until(next_cycle);
+        sync_signal->signal_read_finished();
+        sync_signal->wait_for_signal_updates_finished(cycle);
+      }
+    });
+
+  // Fake controller manager: trigger the controller with the update rate.
+  std::vector<double> execution_times_us;
+  std::vector<double> frequencies_hz;
+  auto next_trigger = std::chrono::steady_clock::now();
+  for (int i = 0; i < update_rate; i++)
+  {
+    next_trigger += cycle;
+    std::this_thread::sleep_until(next_trigger);
+    const auto status = controller.trigger_update(params.clock->now(), rclcpp::Duration(cycle));
+    if (status.execution_time.has_value())
+    {
+      execution_times_us.push_back(static_cast<double>(status.execution_time->count()) / 1e3);
+    }
+    if (status.period.has_value())
+    {
+      frequencies_hz.push_back(1.0 / status.period->seconds());
+    }
+  }
+
+  ASSERT_EQ(
+    controller.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  stop_hardware.store(true);
+  hardware.join();
+
+  const auto mean = [](const std::vector<double> & values)
+  {
+    return std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(values.size());
+  };
+  ASSERT_GT(execution_times_us.size(), update_rate / 2u);
+  ASSERT_GT(frequencies_hz.size(), update_rate / 2u);
+  // update() takes 100 us. The wait for the hardware (about 1.9 ms) must not be included.
+  EXPECT_LT(mean(execution_times_us), 1000.0);
+  EXPECT_GE(mean(execution_times_us), 100.0);
+  // One update() per read, also when waits time out.
+  EXPECT_NEAR(mean(frequencies_hz), update_rate, 0.2 * update_rate);
 
   rclcpp::shutdown();
 }
