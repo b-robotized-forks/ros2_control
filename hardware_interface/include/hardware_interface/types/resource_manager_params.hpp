@@ -106,6 +106,12 @@ struct ResourceManagerParams
   bool handle_exceptions = true;
 
   /**
+   * @brief If true, async hardware components may use CPU cores that are not reserved for
+   * real-time work. See realtime_tools::check_realtime_cpu_affinity().
+   */
+  bool allow_non_realtime_cores = false;
+
+  /**
    * @brief List of component names that should not be loaded.
    * Components in this list will be skipped during the loading and initialization process of RM.
    */

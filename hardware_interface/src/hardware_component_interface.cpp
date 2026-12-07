@@ -139,14 +139,18 @@ CallbackReturn HardwareComponentInterface::init(
     async_thread_params.scheduling_policy =
       realtime_tools::AsyncSchedulingPolicy(info_.async_params.scheduling_policy);
     async_thread_params.cpu_affinity_cores = info_.async_params.cpu_affinity_cores;
+    async_thread_params.allow_non_realtime_cores = params.allow_non_realtime_cores;
     async_thread_params.clock = params.clock;
     async_thread_params.logger = get_logger();
     async_thread_params.exec_rate = params.hardware_info.rw_rate;
     async_thread_params.print_warnings = info_.async_params.print_warnings;
-    if (!info_.async_params.thread_name.empty()) {
+    if (!info_.async_params.thread_name.empty())
+    {
       async_thread_params.thread_name = info_.async_params.thread_name;
-    } else {
-      async_thread_params.thread_name = info_.name; 
+    }
+    else
+    {
+      async_thread_params.thread_name = info_.name;
     }
     RCLCPP_INFO(
       get_logger(), "Starting async handler with scheduler priority: %d and policy : %s",
@@ -202,7 +206,8 @@ CallbackReturn HardwareComponentInterface::init(
           {
             RCLCPP_WARN_THROTTLE(
               get_node()->get_logger(), *get_node()->get_clock(), 1000,
-              "Not all self-paced controllers finished updating before continuing with write() in the "
+              "Not all self-paced controllers finished updating before continuing with write() in "
+              "the "
               "allotted time: %ld us",
               sync_barrier_timeout_ns.count() / 1000);
           }
