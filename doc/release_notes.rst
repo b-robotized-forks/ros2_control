@@ -17,6 +17,7 @@ controller_interface
 
 controller_manager
 ******************
+* If the system reserves CPU cores for real-time work (``isolcpus``, ``nohz_full`` or isolated cgroup v2 partitions), the real-time threads of the controller manager, of asynchronous hardware components and of asynchronous controllers are pinned to these cores by default. A CPU affinity with other cores is an error, unless the new parameter ``allow_non_realtime_cores`` is ``true``.
 * The ``bcolors`` class now respects the ``RCUTILS_COLORIZED_OUTPUT`` environment
   variable to automatically disable colors in non-TTY and CI environments.
 * New parameters ``diagnostics.controller_manager.window_duration``, ``diagnostics.controllers.window_duration`` and ``diagnostics.hardware_components.window_duration`` make the periodicity diagnostics (and the execution time diagnostics of the controllers and hardware components) judge the last ``window_duration`` seconds instead of all cycles since startup, so a single slow cycle at bring-up no longer holds the diagnostic in ``WARN`` or ``ERROR`` for the rest of the run. The since-startup statistics are still reported, and the recent ones are added as ``periodicity.recent`` and ``execution_time.recent``. The default ``-1.0`` keeps the previous behavior. (`#3749 <https://github.com/ros-controls/ros2_control/pull/3749>`__)

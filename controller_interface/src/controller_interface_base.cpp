@@ -361,6 +361,7 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
     {
       async_params.thread_name = get_node()->get_name();
     }
+    async_params.allow_non_realtime_cores = params.allow_non_realtime_cores;
 
     if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::DETACHED)
     {
@@ -377,108 +378,116 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
       async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SELF_PACED ||
       async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::DETACHED;
 
-    if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SELF_PACED)
+    try
     {
-      // TODO: (nb) do we parametrize this 0.9?
-      std::chrono::nanoseconds sync_signal_timeout =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::duration<double>(0.9 / get_update_rate()));
+      if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::SELF_PACED)
+      {
+        // TODO: (nb) do we parametrize this 0.9?
+        std::chrono::nanoseconds sync_signal_timeout =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double>(0.9 / get_update_rate()));
 
-      impl_->async_handler_->init(
-        [this, sync_signal_timeout](const rclcpp::Time & time, const rclcpp::Duration & period)
-        {
-          if (impl_->hardware_sync_signal_)
+        impl_->async_handler_->init(
+          [this, sync_signal_timeout](const rclcpp::Time & time, const rclcpp::Duration & period)
           {
-            auto cycle_count =
-              impl_->hardware_sync_signal_->wait_for_signal_read_finished(sync_signal_timeout);
-
-            if (!cycle_count.has_value())
+            if (impl_->hardware_sync_signal_)
             {
-              // timeout! return and allow for cleanup
-              impl_->sync_timeouts_++;
+              auto cycle_count =
+                impl_->hardware_sync_signal_->wait_for_signal_read_finished(sync_signal_timeout);
+
+              if (!cycle_count.has_value())
+              {
+                // timeout! return and allow for cleanup
+                impl_->sync_timeouts_++;
+                return return_type::OK;
+              }
+
+              // Update introspection variables.
+              auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+              auto last_signal_time =
+                impl_->hardware_sync_signal_->get_last_signal_read_finished_time();
+              impl_->sync_triggers_ = static_cast<int64_t>(cycle_count.value());
+              impl_->sync_latency_us_ =
+                static_cast<double>(now - static_cast<int64_t>(last_signal_time)) / 1000.0;
+            }
+
+            // The loop of the async thread runs also when the controller is not active. Do not call
+            // update() then: on_activate() and on_deactivate() change the interfaces.
+            ScopedFlag update_in_progress(impl_->loop_update_in_progress_);
+            if (!is_async_update_allowed())
+            {
+              if (impl_->hardware_sync_signal_)
+              {
+                impl_->hardware_sync_signal_->signal_update_finished();
+              }
               return return_type::OK;
             }
 
-            // Update introspection variables.
-            auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-            auto last_signal_time =
-              impl_->hardware_sync_signal_->get_last_signal_read_finished_time();
-            impl_->sync_triggers_ = static_cast<int64_t>(cycle_count.value());
-            impl_->sync_latency_us_ =
-              static_cast<double>(now - static_cast<int64_t>(last_signal_time)) / 1000.0;
-          }
-
-          // The loop of the async thread runs also when the controller is not active. Do not call
-          // update() then: on_activate() and on_deactivate() change the interfaces.
-          ScopedFlag update_in_progress(impl_->loop_update_in_progress_);
-          if (!is_async_update_allowed())
-          {
+            // The async handler takes time and period before the wait for the hardware. A wait that
+            // times out loses its period. Take time and period after the wait.
+            rclcpp::Time update_time = time;
+            rclcpp::Duration update_period = period;
+            bool has_period = true;
             if (impl_->hardware_sync_signal_)
             {
-              impl_->hardware_sync_signal_->signal_update_finished();
+              update_time = impl_->ctrl_itf_params_.clock->now();
+              has_period =
+                impl_->last_sync_update_time_.get_clock_type() == update_time.get_clock_type();
+              if (has_period)
+              {
+                update_period = update_time - impl_->last_sync_update_time_;
+              }
+              impl_->last_sync_update_time_ = update_time;
             }
-            return return_type::OK;
-          }
 
-          // The async handler takes time and period before the wait for the hardware. A wait that
-          // times out loses its period. Take time and period after the wait.
-          rclcpp::Time update_time = time;
-          rclcpp::Duration update_period = period;
-          bool has_period = true;
-          if (impl_->hardware_sync_signal_)
-          {
-            update_time = impl_->ctrl_itf_params_.clock->now();
-            has_period =
-              impl_->last_sync_update_time_.get_clock_type() == update_time.get_clock_type();
-            if (has_period)
+            // call signal_update_finished() even if update() throws.
+            try
             {
-              update_period = update_time - impl_->last_sync_update_time_;
+              auto result =
+                impl_->measured_loop_update(*this, update_time, update_period, has_period);
+              if (impl_->hardware_sync_signal_)
+              {
+                impl_->hardware_sync_signal_->signal_update_finished();
+              }
+              return result;
             }
-            impl_->last_sync_update_time_ = update_time;
-          }
+            catch (...)
+            {
+              if (impl_->hardware_sync_signal_)
+              {
+                impl_->hardware_sync_signal_->signal_update_finished();
+              }
+              throw;
+            }
+          },
+          async_params);
 
-          // call signal_update_finished() even if update() throws.
-          try
+        REGISTER_ROS2_CONTROL_INTROSPECTION("sync_triggers", &impl_->sync_triggers_);
+        REGISTER_ROS2_CONTROL_INTROSPECTION("sync_latency_us", &impl_->sync_latency_us_);
+        REGISTER_ROS2_CONTROL_INTROSPECTION("sync_timeouts", &impl_->sync_timeouts_);
+      }
+      else
+      {
+        impl_->async_handler_->init(
+          [this](const rclcpp::Time & time, const rclcpp::Duration & period)
           {
-            auto result =
-              impl_->measured_loop_update(*this, update_time, update_period, has_period);
-            if (impl_->hardware_sync_signal_)
+            // The DETACHED loop runs also when the controller is not active.
+            ScopedFlag update_in_progress(impl_->loop_update_in_progress_);
+            if (!is_async_update_allowed())
             {
-              impl_->hardware_sync_signal_->signal_update_finished();
+              return return_type::OK;
             }
-            return result;
-          }
-          catch (...)
-          {
-            if (impl_->hardware_sync_signal_)
-            {
-              impl_->hardware_sync_signal_->signal_update_finished();
-            }
-            throw;
-          }
-        },
-        async_params);
-
-      REGISTER_ROS2_CONTROL_INTROSPECTION("sync_triggers", &impl_->sync_triggers_);
-      REGISTER_ROS2_CONTROL_INTROSPECTION("sync_latency_us", &impl_->sync_latency_us_);
-      REGISTER_ROS2_CONTROL_INTROSPECTION("sync_timeouts", &impl_->sync_timeouts_);
+            return impl_->measured_loop_update(*this, time, period, true);
+          },
+          async_params);
+      }
     }
-    else
+    catch (const std::runtime_error & e)
     {
-      impl_->async_handler_->init(
-        [this](const rclcpp::Time & time, const rclcpp::Duration & period)
-        {
-          // The DETACHED loop runs also when the controller is not active.
-          ScopedFlag update_in_progress(impl_->loop_update_in_progress_);
-          if (!is_async_update_allowed())
-          {
-            return return_type::OK;
-          }
-          return impl_->measured_loop_update(*this, time, period, true);
-        },
-        async_params);
+      RCLCPP_ERROR(get_node()->get_logger(), "%s", e.what());
+      impl_->async_handler_.reset();
+      return get_node()->get_current_state();
     }
-
     impl_->async_handler_->start_thread();
   }
 
