@@ -13,6 +13,7 @@ For details on each type check :ref:`overview_hardware_components` description.
 
    Hardware Interface Types <hardware_interface_types_userdoc>
    Writing a Hardware Component <writing_new_hardware_component>
+   Making a Hardware Component Real-Time Safe <realtime_hardware_components>
    Different Update Rates <different_update_rates_userdoc>
    Asynchronous Execution <asynchronous_components>
    Semantic Components <semantic_components>

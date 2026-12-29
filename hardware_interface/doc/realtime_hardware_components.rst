@@ -6,7 +6,7 @@ Making a Hardware Component Real-Time Safe
 ==========================================
 
 A hardware component is considered real-time safe if we can guarantee that all its functions that run inside the control loop finish within the controller manager cycle.
-This must also be true when a message is late, a cable is unplugged, or the robot reports a fault.    
+This must also be true when a message is late, a cable is unplugged, or the robot reports a fault.
 
 | For the background, see the ROS 2 design article `Introduction to Real-time Systems`_.
 
@@ -51,12 +51,267 @@ See the code of the `resource manager`_ and the `controller manager`_ for detail
 What to avoid in these functions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* **Waiting for a message without a short timeout.** Set a short timeout yourself, or use a non-blocking call.
-* **Service calls, connection setup and** ``sleep``. Move them to a separate thread.
-* **Memory allocation**, for example growing a ``std::vector``. `It can take an unknown time <Introduction to Real-time Systems_>`_. Allocate the memory in ``on_configure()``.
-* **A mutex that another thread can hold for a long time.** Use ``try_lock``, ``std::atomic``, or a buffer from `realtime_tools`_.
-* **Log messages in every cycle.** Logging `locks a global mutex <rclcpp logging_>`_. Use a state interface, or log from a separate thread.
-* **Access to interfaces by name**, for example ``set_state(name, value)``. It `waits for a lock <hardware component interface_>`_. Get the interface handles in ``on_configure()``, and pass ``false`` as the last argument so that the call does not wait.
+Waiting
+  Set a short timeout, or use a non-blocking call.
+
+Slow work
+  Move service calls, connection setup and ``sleep`` to a separate thread.
+
+Memory allocation
+  It `can take an unknown time <Introduction to Real-time Systems_>`_. Allocate memory in ``on_configure()``.
+
+Locks
+  Do not wait for a mutex that another thread can hold for a long time. Use ``try_lock``, ``std::atomic``, or a buffer from `realtime_tools`_.
+
+Logging
+  Each message `locks a global mutex <rclcpp logging_>`_. Do not log in every cycle. Use a state interface instead.
+
+Interface access by name
+  It `waits for a lock <hardware component interface_>`_. Get the interface handles in ``on_configure()``, and use them with the last argument set to ``false``.
+
+Choosing a design
+-----------------
+
+Two questions decide which design fits your robot:
+
+#. **Who sets the clock?** With a streaming protocol, the robot sends its state at a fixed rate and expects a new command in every cycle.
+   With a request-reply protocol, the robot only answers when the driver asks.
+#. **How long can one exchange take?** Use the longest time, not the average.
+
+Wait for the next robot message
+  For a streaming protocol, if the control loop can follow the clock of the robot.
+  ``read()`` takes the newest message that has already arrived. If there is none, it waits for the next one, but not longer than a timeout. ``write()`` sends the reply.
+  Check the timeout of your library, because it can be too long, for example `1 s in libfranka <libfranka timeout_>`_.
+  If you cannot change it, run the component with ``is_async="true"``.
+  The loop only follows the robot in every cycle if the controller manager does not sleep on its own clock. See the settings in the `code example <Wait for the next robot message_>`_.
+  Example for ``read()``: `Franka <Franka read_>`_.
+
+Send now, receive in the next cycle
+  For a request-reply protocol, if the request can be sent without waiting.
+  ``write()`` sends the request, and a later ``read()`` takes the reply without waiting.
+  Example: `Kinova <Kinova read_>`_.
+
+Exchange the data in a separate thread
+  For a streaming protocol, if the control loop keeps its own clock. Also for a slow exchange, for example on a serial bus.
+  A thread of the driver or of the vendor library receives the data, and ``read()`` only copies the latest data from the buffer.
+  Example: `FANUC <FANUC client_>`_.
+
+Request and wait for the reply
+  For a request-reply protocol, if the library always waits for the reply, for example from a PLC.
+  Run the component with ``is_async="true"``, and send one request for all values.
+  Set a short timeout yourself, because the default can be several seconds, for example `5 s in open62541 <open62541 timeout_>`_.
+  Example for one request: `OPC UA <OPC UA read_>`_.
+
+Offload blocking calls to a worker thread
+  Use it in addition to one of the designs above, for single calls that block, for example a fault reset or a slow gripper command.
+  The control loop only sets a request, and the worker thread executes it.
+  Example: `Kinova <Kinova worker_>`_.
+
+.. note::
+  With ``is_async="true"``, ``read()`` and ``write()`` run in their own thread. This protects the control loop from a slow robot, but it does not make the robot faster.
+  Controllers can then get the same state more than once. See :ref:`asynchronous_components`.
+
+Design patterns
+---------------
+
+The examples are shortened. ``socket_``, ``client_``, ``packet_``, ``update_states()`` and ``make_command()`` stand for the code of your driver.
+
+Wait for the next robot message
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: cpp
+
+  hardware_interface::return_type read(const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    // Takes the newest message, or waits for the next one until the timeout
+    if (!socket_.receive(packet_, read_timeout_))
+    {
+      return hardware_interface::return_type::ERROR;
+    }
+    update_states(packet_);
+    return hardware_interface::return_type::OK;
+  }
+
+  hardware_interface::return_type write(const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    // Sends the reply to the message from read()
+    return socket_.send(make_command(packet_)) ? hardware_interface::return_type::OK
+                                               : hardware_interface::return_type::ERROR;
+  }
+
+It is the only component that waits
+  Run it synchronously, and set ``hardware_synchronization.expect_blocking_read_write`` to ``true`` in the :ref:`controller manager <controller_manager_userdoc>`.
+  The robot then sets the clock of the control loop.
+
+There are other components
+  Use ``is_async="true"`` with ``scheduling_policy="self_paced"``. See :ref:`asynchronous_components`.
+  The component then follows the robot in its own thread.
+
+.. note::
+  ``read()`` is also called in the ``inactive`` state, but ``write()`` is not.
+  Check what your robot does if it gets no reply in this state.
+
+Send now, receive in the next cycle
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: cpp
+
+  hardware_interface::return_type read(const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    // Gets the newest reply and drops the older ones. Does not wait.
+    // Without a new reply, packet_ keeps the last one.
+    socket_.try_receive_latest(packet_);
+
+    // One request per cycle: the difference is the age of the state in cycles
+    if (sent_sequence_ - packet_.sequence > max_age_cycles_)
+    {
+      return hardware_interface::return_type::ERROR;
+    }
+    update_states(packet_);
+    return hardware_interface::return_type::OK;
+  }
+
+  hardware_interface::return_type write(const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    // If this fails, the age check in read() detects the missing reply
+    socket_.try_send(make_command(++sent_sequence_));
+    return hardware_interface::return_type::OK;
+  }
+
+Reply time
+  If the reply arrives before the next ``read()``, the state is one cycle old. If it arrives later, the state is older.
+
+First state
+  Read the first state in ``on_activate()``, and set its sequence number to ``sent_sequence_`` there.
+
+.. note::
+  In the ``inactive`` state, ``write()`` is not called. No request is sent, and the state is not updated.
+
+Exchange the data in a separate thread
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: cpp
+
+  realtime_tools::RealtimeTripleBuffer<Packet> states_;
+  std::atomic<bool> connected_{true};
+
+  // Thread of the driver, the only writer
+  void receive_loop()
+  {
+    while (!stop_ && connected_)
+    {
+      if (socket_.receive(packet_, receive_timeout_))
+      {
+        states_.write_buffer() = packet_;
+        states_.publish();
+      }
+      else
+      {
+        connected_ = false;
+      }
+    }
+  }
+
+  // Control loop, the only reader
+  hardware_interface::return_type read(const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    if (!connected_)
+    {
+      return hardware_interface::return_type::ERROR;
+    }
+    update_states(states_.read());  // the latest state, without waiting
+    return hardware_interface::return_type::OK;
+  }
+
+Lost connection
+  The thread detects it with the receive timeout, and ``read()`` returns the error.
+
+First sample
+  Wait for it in ``on_configure()``, with a timeout. Otherwise the first ``read()`` returns the initial values of the buffer.
+
+Commands
+  Use a second buffer if the thread also sends the commands. In this direction, ``write()`` is the only writer.
+
+Request and wait for the reply
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: cpp
+
+  // on_configure(): do not use the default timeout of the library
+  client_.set_timeout(request_timeout_);
+
+  hardware_interface::return_type read(const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    // One request for all values. Waits for the reply, but not longer than the timeout.
+    if (!client_.read_all(values_))
+    {
+      return hardware_interface::return_type::ERROR;
+    }
+    update_states(values_);
+    return hardware_interface::return_type::OK;
+  }
+
+  hardware_interface::return_type write(const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    return client_.write_all(make_command(values_)) ? hardware_interface::return_type::OK
+                                                    : hardware_interface::return_type::ERROR;
+  }
+
+Run the component in its own thread:
+
+.. code-block:: xml
+
+  <ros2_control name="plc" type="system" is_async="true" rw_rate="50">
+    <properties>
+      <async scheduling_policy="detached"/>
+    </properties>
+    ...
+  </ros2_control>
+
+Rate
+  Choose ``rw_rate`` so that both requests normally fit into one period. See :ref:`different_update_rates_userdoc`.
+
+Timeout
+  Keep it short, also in an asynchronous component. After an error, the control loop `waits until the running cycle of the component is finished <pause async_>`_.
+
+Offload blocking calls to a worker thread
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: cpp
+
+  std::atomic<bool> reset_requested_{false};
+  std::atomic<bool> reset_running_{false};
+
+  // In write()
+  if (reset_command && !reset_running_)
+  {
+    reset_running_ = true;
+    reset_requested_ = true;
+  }
+  if (reset_running_)
+  {
+    return hardware_interface::return_type::OK;  // send no commands during the reset
+  }
+
+  // Worker thread
+  void worker_loop()
+  {
+    while (!stop_)
+    {
+      if (reset_requested_.exchange(false))
+      {
+        client_.reset_fault(service_timeout_);  // can block
+        reset_running_ = false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+
+Several commands in a fixed order
+  Use a queue instead of a flag, for example ``realtime_tools::LockFreeSPSCQueue``.
+
+Shared connection
+  Check that the vendor library allows calls from two threads at the same time.
 
 .. _Introduction to Real-time Systems: https://design.ros2.org/articles/realtime_background.html
 .. _resource manager: https://github.com/ros-controls/ros2_control/blob/de1587458fb5526200b6f8d713e3703c29bb1e46/hardware_interface/src/resource_manager.cpp#L2343-L2660
@@ -64,3 +319,11 @@ What to avoid in these functions
 .. _realtime_tools: https://control.ros.org/rolling/doc/realtime_tools/doc/index.html
 .. _rclcpp logging: https://github.com/ros2/rclcpp/blob/e116786d4a1b01d0e39deff3b6515437dc897138/rclcpp/src/rclcpp/context.cpp#L125-L135
 .. _hardware component interface: https://github.com/ros-controls/ros2_control/blob/de1587458fb5526200b6f8d713e3703c29bb1e46/hardware_interface/include/hardware_interface/hardware_component_interface.hpp#L312-L351
+.. _Kinova worker: https://github.com/b-robotized-forks/ros2_kortex/blob/a930575454412ae3640ef38271251b6fb444e340/kortex_driver/src/hardware_interface.cpp#L729-L803
+.. _Kinova read: https://github.com/b-robotized-forks/ros2_kortex/blob/a930575454412ae3640ef38271251b6fb444e340/kortex_driver/src/hardware_interface.cpp#L1400-L1420
+.. _Franka read: https://github.com/b-robotized-forks/franka_ros2/blob/31cf94c7b17582cb7afdab4d8efd467113117cf5/franka_hardware/src/franka_hardware_interface.cpp#L366-L404
+.. _FANUC client: https://github.com/b-robotized-forks/fanuc_driver/blob/01bad3feba4f91b4fd0fbd0c76581a312fb23519/fanuc_libs/fanuc_client/src/fanuc_client.cpp#L179-L240
+.. _OPC UA read: https://github.com/b-robotized/ros2_opc_ua/blob/b1d22e40e5ababa82720ee53e9262e1e9a740bf4/opcua_hardware_interface/src/opcua_hardware_interface.cpp#L624-L650
+.. _libfranka timeout: https://github.com/b-robotized-forks/libfranka/blob/4ea75145a177421b4ea1114b683da20586d55c8b/src/network.h#L25-L33
+.. _open62541 timeout: https://github.com/open62541/open62541/blob/fc97330b18bb42766060d35a3c7d8ef0f50b8798/plugins/ua_config_default.c#L2190
+.. _pause async: https://github.com/ros-controls/realtime_tools/blob/2dac4a014d501fe96f3e071a880c85159e4a8dc3/realtime_tools/include/realtime_tools/async_function_handler.hpp#L457-L472
