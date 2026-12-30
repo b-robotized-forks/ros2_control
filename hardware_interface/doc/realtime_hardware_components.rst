@@ -293,6 +293,20 @@ Look at the maximum execution time, not only at the average. A rare blocking cal
 
 The `ROSCon 2026 workshop`_ explains these tools step by step, with slides and hands-on exercises.
 
+Testing the hardware component
+------------------------------
+
+Test the component with the real robot and the update rate that you want to use. Look at the maximum execution times during each test.
+
+.. warning::
+  The robot can stop suddenly during these tests. Keep people away from it, and start at low speed.
+
+#. **Normal operation:** let the robot move for a longer time. No overrun warnings appear.
+#. **Controller switch:** start and stop controllers while other components are active. The control loop does not stop.
+#. **Lost connection:** unplug the network cable while the robot is active. The component reports an error after the time that you have set, and the control loop continues.
+#. **Reconnect:** plug the cable in again, then configure and activate the component. The robot does not jump. Repeat this several times.
+#. **Robot fault:** trigger a fault, for example a protective stop. The control loop continues.
+
 .. _Introduction to Real-time Systems: https://design.ros2.org/articles/realtime_background.html
 .. _resource manager: https://github.com/ros-controls/ros2_control/blob/de1587458fb5526200b6f8d713e3703c29bb1e46/hardware_interface/src/resource_manager.cpp#L2343-L2660
 .. _controller manager: https://github.com/ros-controls/ros2_control/blob/de1587458fb5526200b6f8d713e3703c29bb1e46/controller_manager/src/controller_manager.cpp#L2545-L2580
