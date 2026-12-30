@@ -10,7 +10,7 @@ This must also be true when a message is late, a cable is unplugged, or the robo
 
 | For the background, see the ROS 2 design article `Introduction to Real-time Systems`_.
 
-This guide explains how to choose a design for the communication protocol of your robot.
+This guide explains how to choose a design for the communication protocol of your robot and how to diagnose overruns.
 It assumes that you know how to :ref:`write a hardware component <writing_new_hardware_component>`.
 
 | For the real-time setup of the computer, see the *Determinism* section of the :ref:`controller manager documentation <controller_manager_userdoc>`.
@@ -109,6 +109,7 @@ Request and wait for the reply
 .. warning::
   Be careful with ``on_error()``: it runs in the control loop, also for asynchronous components.
   Do not close the connection or reset a fault there directly, because these calls can block.
+  ``on_cleanup()`` is not called after an error.
   Offload blocking calls to another thread: the control loop only sets a request, and the other thread executes it. Example: `Kinova <Kinova worker_>`_.
 
 Design patterns
@@ -232,6 +233,9 @@ First sample
 Commands
   Use a second buffer if the thread also sends the commands. In this direction, ``write()`` is the only writer.
 
+Thread priority
+  A new thread `inherits the priority <inheritsched_>`_ of the thread that creates it. Set the priority yourself.
+
 Request and wait for the reply
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -274,6 +278,21 @@ Rate
 Timeout
   Keep it short, also in an asynchronous component. After an error, the control loop `waits until the running cycle of the component is finished <pause async_>`_.
 
+Diagnosing overruns
+-------------------
+
+An overrun means that one control loop cycle takes longer than its period.
+The controller manager then prints a warning with the read, update and write time of this cycle.
+
+It also publishes the execution time and the periodicity of each hardware component and controller:
+
+* ``~/statistics``: all values. See :doc:`introspection <../../doc/introspection>`.
+* ``/diagnostics``: a summary with ``OK``, ``WARN`` or ``ERROR``
+
+Look at the maximum execution time, not only at the average. A rare blocking call is hardly visible in the average.
+
+The `ROSCon 2026 workshop`_ explains these tools step by step, with slides and hands-on exercises.
+
 .. _Introduction to Real-time Systems: https://design.ros2.org/articles/realtime_background.html
 .. _resource manager: https://github.com/ros-controls/ros2_control/blob/de1587458fb5526200b6f8d713e3703c29bb1e46/hardware_interface/src/resource_manager.cpp#L2343-L2660
 .. _controller manager: https://github.com/ros-controls/ros2_control/blob/de1587458fb5526200b6f8d713e3703c29bb1e46/controller_manager/src/controller_manager.cpp#L2545-L2580
@@ -288,3 +307,5 @@ Timeout
 .. _libfranka timeout: https://github.com/b-robotized-forks/libfranka/blob/4ea75145a177421b4ea1114b683da20586d55c8b/src/network.h#L25-L33
 .. _open62541 timeout: https://github.com/open62541/open62541/blob/fc97330b18bb42766060d35a3c7d8ef0f50b8798/plugins/ua_config_default.c#L2190
 .. _pause async: https://github.com/ros-controls/realtime_tools/blob/2dac4a014d501fe96f3e071a880c85159e4a8dc3/realtime_tools/include/realtime_tools/async_function_handler.hpp#L457-L472
+.. _ROSCon 2026 workshop: https://control.ros.org/rolling/doc/resources/roscon2026_workshop.html
+.. _inheritsched: https://man7.org/linux/man-pages/man3/pthread_attr_setinheritsched.3.html
