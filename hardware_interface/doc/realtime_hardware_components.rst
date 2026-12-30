@@ -10,7 +10,7 @@ This must also be true when a message is late, a cable is unplugged, or the robo
 
 | For the background, see the ROS 2 design article `Introduction to Real-time Systems`_.
 
-This guide explains how to choose a design for the communication protocol of your robot and how to handle timeouts and lost connections.
+This guide explains how to choose a design for the communication protocol of your robot.
 It assumes that you know how to :ref:`write a hardware component <writing_new_hardware_component>`.
 
 | For the real-time setup of the computer, see the *Determinism* section of the :ref:`controller manager documentation <controller_manager_userdoc>`.
@@ -102,14 +102,14 @@ Request and wait for the reply
   Set a short timeout yourself, because the default can be several seconds, for example `5 s in open62541 <open62541 timeout_>`_.
   Example for one request: `OPC UA <OPC UA read_>`_.
 
-Offload blocking calls to a worker thread
-  Use it in addition to one of the designs above, for single calls that block, for example a fault reset or a slow gripper command.
-  The control loop only sets a request, and the worker thread executes it.
-  Example: `Kinova <Kinova worker_>`_.
-
 .. note::
   With ``is_async="true"``, ``read()`` and ``write()`` run in their own thread. This protects the control loop from a slow robot, but it does not make the robot faster.
   Controllers can then get the same state more than once. See :ref:`asynchronous_components`.
+
+.. warning::
+  Be careful with ``on_error()``: it runs in the control loop, also for asynchronous components.
+  Do not close the connection or reset a fault there directly, because these calls can block.
+  Offload blocking calls to another thread: the control loop only sets a request, and the other thread executes it. Example: `Kinova <Kinova worker_>`_.
 
 Design patterns
 ---------------
@@ -273,45 +273,6 @@ Rate
 
 Timeout
   Keep it short, also in an asynchronous component. After an error, the control loop `waits until the running cycle of the component is finished <pause async_>`_.
-
-Offload blocking calls to a worker thread
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-.. code-block:: cpp
-
-  std::atomic<bool> reset_requested_{false};
-  std::atomic<bool> reset_running_{false};
-
-  // In write()
-  if (reset_command && !reset_running_)
-  {
-    reset_running_ = true;
-    reset_requested_ = true;
-  }
-  if (reset_running_)
-  {
-    return hardware_interface::return_type::OK;  // send no commands during the reset
-  }
-
-  // Worker thread
-  void worker_loop()
-  {
-    while (!stop_)
-    {
-      if (reset_requested_.exchange(false))
-      {
-        client_.reset_fault(service_timeout_);  // can block
-        reset_running_ = false;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-  }
-
-Several commands in a fixed order
-  Use a queue instead of a flag, for example ``realtime_tools::LockFreeSPSCQueue``.
-
-Shared connection
-  Check that the vendor library allows calls from two threads at the same time.
 
 .. _Introduction to Real-time Systems: https://design.ros2.org/articles/realtime_background.html
 .. _resource manager: https://github.com/ros-controls/ros2_control/blob/de1587458fb5526200b6f8d713e3703c29bb1e46/hardware_interface/src/resource_manager.cpp#L2343-L2660
